@@ -156,7 +156,7 @@ def ago(seconds):
 
 def what_of(job):
     what=job['kind']+('/'+job['step'] if job.get('step') and job['step']!=job['kind'] else '')
-    return what+(' ('+job['mode']+')' if job.get('mode') else '')
+    return what+(' ('+job['mode']+(', urgent' if job.get('urgent') else '')+')' if job.get('mode') else '')
 
 
 def whose(job):
@@ -214,7 +214,9 @@ def speeds(text, paint):
         lines=[head+'engine  '+pair(text)+' per stream'+accept+busy+paint('  (last %ds%s)'%(text['window_s'],''.join('; '+age for age in ages)),'2')]
     else:lines=[head+paint('speeds need llama-server --metrics','2')+busy]
     for slot in text['streams']:
-        lines.append(pad+'slot %-2d '%slot['slot']+'prompt %d (%d cached), %d decoded'%(slot['prompt'],slot['cached'],slot['decoded'])
+        progress=('prompt %d'%slot['prompt'] if slot['decoded'] is None   # Strata's /slots: only the prompt
+                  else 'prompt %d (%d cached), %d decoded'%(slot['prompt'],slot['cached'],slot['decoded']))
+        lines.append(pad+'slot %-2d '%slot['slot']+progress
                      +('' if slot['busy'] else paint('  done','2')))
     return lines
 
@@ -252,6 +254,8 @@ def frame(state, error, devices, nvidia, amd, width, paint, now, limit):
         title=paint(lane,'1;36')+'  '+device.get('display',lane)+(paint('  ('+card['model']+')','2') if card and card.get('model') else '')
         if info.get('lent'):
             lent=info['lent'];title+='  '+paint('lent %s to %s until %s'%(lent['mode'],whose(lent),time.strftime('%m-%d %H:%M',time.localtime(lent['deadline']))),'35')
+            if lent.get('preemptible'):
+                title+=paint({'asked':', preemptible: asked to stop for engine calls','yielded':', preemptible: serving engine calls'}.get(lent.get('yield'),', preemptible'),'35')
         for lend in info.get('shared') or []:
             title+='  '+paint('shared %s GiB with %s until %s'%(lend['vram_gib'],whose(lend),time.strftime('%m-%d %H:%M',time.localtime(lend['deadline']))),'35')
         if info.get('blocked'):title+='  '+paint('blocked: '+info['blocked'],'31')

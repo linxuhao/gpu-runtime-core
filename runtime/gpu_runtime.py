@@ -59,7 +59,12 @@ VRAM_IDLE_BYTES=512*1024*1024
 GIB=1024**3
 VRAM_MARGIN_GIB=0.5    # kept free on an lru card beyond what the newcomer declares
 VRAM_SETTLE_S=10       # how long an evicted process's memory may take to show as free
-POWER_RESEND_S=60      # an unchanged power limit is sent again after this long (the helper may have restarted)
+POWER_RESEND_S=60      # unchanged card settings are sent again after this long (the helper may have restarted)
+# What an NVIDIA card runs at, set per tenant through the root helper: the power limit (W), the clock ceiling (MHz,
+# locked clocks) and the V/F curve offset (MHz). A card declares the ones it manages and their values while no
+# tenant declares its own; the helper fixes what each card accepts.
+CLOCK_KEYS={'clock_max_mhz':(1,10000),'vf_offset_mhz':(-1000,1000)}   # name -> (lowest, highest) the config may say
+TUNING_KEYS=('power_w',*CLOCK_KEYS)
 SERVER_STARTUP_S=240   # how long a server tenant may take to answer its health route; `startup_s` raises it
 TENANT_BUSY_WAIT_S=930 # how long moving a tenant waits for a call using it on another device (one call: up to 900 s)
 # Where a Vulkan ICD manifest is looked for, in order: Mesa's RADV is under /usr/share; inside the
@@ -159,7 +164,7 @@ def expand_services(config):
     tenants=dict(config['tenants']);restore=list(config.get('policy',{}).get('idle',{}).get('restore',[]))
     for name,service in services.items():
         key='service '+name+': '
-        unknown=set(service)-{'names','placement','backends','slots','routes','linger_s','spill','poll','power_w'}
+        unknown=set(service)-{'names','placement','backends','slots','routes','linger_s','spill','poll',*TUNING_KEYS}
         if unknown:raise ValueError(key+'unknown fields '+', '.join(sorted(unknown)))
         placement=service.get('placement','prefer');backends=service.get('backends')
         if placement not in ('prefer','spread'):raise ValueError(key+'placement must be prefer or spread')
@@ -174,7 +179,7 @@ def expand_services(config):
             if missing:raise ValueError(key+'backend '+backend['device']+' needs '+', '.join(missing))
         common={'kind':'server','service':name,'models':list(service.get('names',[name])),
                 'routes':list(service.get('routes') or SERVICE_ROUTES)}
-        for key in ('slots','linger_s','spill','poll','power_w'):
+        for key in ('slots','linger_s','spill','poll',*TUNING_KEYS):
             if key in service:common[key]=service[key]
         if placement=='prefer':
             first,*rest=backends;spec={**common,**first}
@@ -195,6 +200,13 @@ def expand_services(config):
     return {**config,'tenants':tenants,'policy':policy}
 
 
+def check_clock(who, key, value):
+    """A clock setting (CLOCK_KEYS) is a whole number of MHz within its range; None means not declared."""
+    if value is None:return
+    low,high=CLOCK_KEYS[key.rpartition('.')[2]]
+    if type(value)!=int or not low<=value<=high:raise ValueError('%s: %s must be a whole number of MHz from %d to %d'%(who,key,low,high))
+
+
 def load_config(path):
     config=json.loads(Path(path).read_text())
     if config.get('schema')!=2:raise ValueError('gpu-config.json must declare "schema": 2')
@@ -210,6 +222,9 @@ def load_config(path):
         if spec.get('queue','priority') not in ('priority','fifo','affinity'):raise ValueError('device '+name+': queue must be priority, fifo or affinity')
         if 'power_w' in spec and (spec['vendor']!='nvidia' or isinstance(spec['power_w'],bool) or not isinstance(spec['power_w'],(int,float)) or not 0<spec['power_w']<=2000):
             raise ValueError('device '+name+': power_w is an NVIDIA card\'s limit in W, a number above 0, at most 2000')
+        for key in CLOCK_KEYS:
+            if key in spec and spec['vendor']!='nvidia':raise ValueError('device '+name+': '+key+' is for an NVIDIA card')
+            check_clock('device '+name,key,spec.get(key))
     jobs={}   # job kind -> the tenant that runs it
     for name,spec in tenants.items():
         kind=spec.get('kind','server')
@@ -230,6 +245,9 @@ def load_config(path):
                     +[(part+'.'+key,slot.get(key)) for part,slot in parts.items() if part]:
                 if value is not None and (isinstance(value,bool) or not isinstance(value,(int,float)) or not 0<value<=most):
                     raise ValueError('tenant %s: %s must be a number above 0, at most %d'%(name,where,most))
+        for key in CLOCK_KEYS:
+            for where,value in [(key,spec.get(key))]+[(part+'.'+key,slot.get(key)) for part,slot in parts.items() if part]:
+                check_clock('tenant '+name,where,value)
         calls=spec.get('slots',1)
         if type(calls)!=int or not 1<=calls<=64:raise ValueError('tenant '+name+': slots must be an integer from 1 to 64')
         models=spec.get('models',[])
@@ -283,6 +301,7 @@ class Device:
         self.display=spec.get('name',name);self.placement=spec.get('placement','exclusive');self.queue=spec.get('queue','priority')
         self.vram_margin=spec.get('vram_margin_gib',VRAM_MARGIN_GIB)*GIB
         self.power_cap_w=spec.get('power_cap_w');self.power_w=spec.get('power_w')   # power_w: an NVIDIA card's limit while no tenant declares one
+        self.clock_max_mhz=spec.get('clock_max_mhz');self.vf_offset_mhz=spec.get('vf_offset_mhz')   # its clocks, likewise (CLOCK_KEYS)
         self.vulkan_icd=spec.get('vulkan_icd','radeon' if self.vendor=='amd' else 'nvidia')
         self.vulkan_index=spec.get('vulkan_index',0);self.vulkan_icd_path=spec.get('vulkan_icd_path')
 
@@ -375,8 +394,9 @@ class Scheduler:
         # (tenant, device) -> calls using it there now, counted from before it is placed there: another
         # device's queue does not move it meanwhile (see _leave). `freed` is signalled as each one ends.
         self.uses={};self.freed=threading.Condition(self.control)
-        # Power: an NVIDIA card declaring power_w runs at the lowest power_w of the tenants using it
-        # (see _power), set through a root helper's socket; device -> (W, when) last set.
+        # Power and clocks: an NVIDIA card declaring power_w, clock_max_mhz or vf_offset_mhz runs at the lowest
+        # value of each among the tenants using it (see _power), set through a root helper's socket;
+        # device -> (settings, when) last set.
         self.power_socket=os.environ.get('GPU_POWER_SOCKET') or str(self.state/'power.sock')
         self.power_lock=threading.Lock();self.power_sent={}
         self.loading={}                # tenant -> the device a queue is starting it on (E22: one process per tenant)
@@ -545,35 +565,46 @@ class Scheduler:
                 self.freed.notify_all()
             self._power(device)
 
-    def power_of(self, name):
-        """The power limit (W) tenant or part `name` declares: the part's own power_w, else its tenant's."""
+    def tuning_of(self, name, key):
+        """What tenant or part `name` declares for `key` (TUNING_KEYS): the part's own, else its tenant's."""
         tenant,_,part=name.partition('.');spec=self.tenants.get(tenant) or {}
         slot=spec.get(part) if part else None
-        return slot['power_w'] if isinstance(slot,dict) and 'power_w' in slot else spec.get('power_w')
+        return slot[key] if isinstance(slot,dict) and key in slot else spec.get(key)
+
+    def power_of(self, name):return self.tuning_of(name,'power_w')
 
     def _power(self, device):
-        """An NVIDIA card that declares power_w: the lowest power_w among the tenants using it now,
-        its own once none does (a lent card too). Set through the root helper on power_socket (the
+        """An NVIDIA card that declares power_w, clock_max_mhz or vf_offset_mhz: for each, the lowest
+        value among the tenants using it now, its own once none does; while it is lent, what the lend
+        asked for (a lend's `tuning`), else its own. Set through the root helper on power_socket (the
         runtime runs unprivileged); best effort: a failure is logged and the work runs at whatever
-        limit the card has."""
+        settings the card has. Returns whether the settings are in place, None for a card that manages none."""
         card=self.devices[device]
-        if card.vendor!='nvidia' or card.power_w is None:return
+        managed={key:getattr(card,key,None) for key in TUNING_KEYS if getattr(card,key,None) is not None}
+        if card.vendor!='nvidia' or not managed:return None
         with self.power_lock:
-            with self.control:users=[n for (n,d),c in self.uses.items() if d==device and c]
-            caps=[w for w in map(self.power_of,users) if w is not None]
-            watts=min(caps) if caps else card.power_w
+            with self.control:
+                users=[n for (n,d),c in self.uses.items() if d==device and c]
+                lent=self.lent.get(device)
+            settings={}
+            for key,default in managed.items():
+                if lent is not None:value=(lent.get('tuning') or {}).get(key)
+                else:value=min((v for v in (self.tuning_of(n,key) for n in users) if v is not None),default=None)
+                settings[key]=default if value is None else value
             last=self.power_sent.get(device)
-            if last and last[0]==watts and time.monotonic()-last[1]<POWER_RESEND_S:return
+            if last and last[0]==settings and time.monotonic()-last[1]<POWER_RESEND_S:return True
+            ask={'uuid':card.uuid,**{('watts' if k=='power_w' else k):v for k,v in settings.items()}}
             try:
                 with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
                     s.settimeout(5);s.connect(self.power_socket)
-                    s.sendall((json.dumps({'uuid':card.uuid,'watts':watts})+'\n').encode())
+                    s.sendall((json.dumps(ask)+'\n').encode())
                     reply=json.loads(s.makefile('r').readline() or '{}')
                 if not reply.get('ok'):raise RuntimeError(reply.get('error') or 'no reply')
-                self.power_sent[device]=(watts,time.monotonic())
+                self.power_sent[device]=(settings,time.monotonic());return True
             except Exception as exc:
                 self.power_sent.pop(device,None)
-                print('%s: power limit %gW not set: %s'%(device,watts,exc),file=sys.stderr,flush=True)
+                print('%s: %s not set: %s'%(device,', '.join('%s=%g'%kv for kv in settings.items()),exc),file=sys.stderr,flush=True)
+                return False
 
     def _place(self, name, device):
         """Make room on `device` for `name`. Exclusive: everyone else leaves. LRU: the others stay
@@ -785,7 +816,10 @@ class Scheduler:
             self._lease()
             for tenant in self._occupants(device):self._stop_tenant(tenant,name)
             with self.control:self.lent[name]=dict(record)
-            self._power(name)   # the borrower gets the card's own limit
+            # The borrower gets what it asked for (`tuning`), else the card's own settings; whether a request
+            # took effect is recorded with the lend (the helper refuses what the card does not allow).
+            applied=self._power(name)
+            if record.get('tuning'):record['tuning_applied']=bool(applied)
             self._refresh()
         return self._lend_env(device)
 
@@ -822,6 +856,7 @@ class Scheduler:
         check_device); returns those processes, empty when the device is clear."""
         with self.device_locks[name]:
             with self.control:self.lent.pop(name,None)
+            self._power(name)   # back to the card's own settings if the lend asked for others
             return self.check_device(name)
 
     def _stop_batch(self, name):

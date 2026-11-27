@@ -13,9 +13,13 @@ A device can also be lent (research, tools/gpu_borrow.py): a `lend` job queues l
 once granted, keeps the device until it is returned, its deadline passes or its borrower stops
 answering. A granted lend is recorded with its job, so a restart within its deadline (a crash, or a
 stop: stopping leaves a granted lend as it is) lends the device again instead of dropping the
-reservation. A shared lend declares the VRAM it needs (`vram_gib`): shared lends at the head of the
+reservation. A queued or exclusive lend may ask for the card settings it runs at (`power_w`,
+`clock_max_mhz`, `vf_offset_mhz`; on a card that manages them, see Scheduler._power), kept until it
+ends. A shared lend declares the VRAM it needs (`vram_gib`): shared lends at the head of the
 queue are granted side by side while the card has room for what they declare, so several small
-experiments use one card at once; nothing else is placed there until the last one ends. While a
+experiments use one card at once; nothing else is placed there until the last one ends. A queued
+lend may be preemptible: engine calls waiting for its device then have the borrower stop its command
+for a while (see YIELD_MIN_RUN_S and _serve_yielded). While a
 tenant's device is lent or blocked, its new work is queued on its declared `fallback` device; an exclusive lend also moves the work already waiting there, and once the device
 is usable again the work waiting on the fallback moves back. A queue that serves several stages of
 one plugin's jobs prefers the stage whose part is loaded, within BATCH_PASS_LIMIT.
@@ -35,11 +39,12 @@ import shutil
 import signal
 import socketserver
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 
-from gpu_runtime import BATCH_JOBS, CORE_JOBS, Scheduler, tenant_name
+from gpu_runtime import BATCH_JOBS, CLOCK_KEYS, CORE_JOBS, Scheduler, check_clock, tenant_name
 import mesa_check
 import text_rates
 
@@ -71,6 +76,13 @@ MODEL_CALL_KEEP_S=24*3600  # a call by model (/v1/*), record and response, is de
 # preferably one of the stage already loaded; the oldest waiting job is passed over at most this
 # many times before it is served regardless.
 BATCH_PASS_LIMIT=3
+# A queued lend may be preemptible (`preemptible: true`, gpu_borrow.py run --preemptible): an engine call
+# waiting for its device asks the borrower to stop its command (lend_heartbeat says `yield: asked`); once it
+# has (lend_yield), the device serves the calls waiting there and those that follow, then is lent again and
+# the borrower starts its command again (a command that resumes from its checkpoints).
+YIELD_MIN_RUN_S=20*60    # by default the borrower's command runs at least this long between two yields (`min_run_s`)
+YIELD_HOLD_S=5*60        # after its last call the device waits this long for the next one before it is lent again
+YIELD_CLEAR_S=120        # how long the borrower's processes may take to leave the device once it said they stopped
 
 def digest(path):
     """sha256 of a file."""
@@ -348,7 +360,15 @@ class Service:
             if action=='lend_heartbeat':
                 job=self._job(args['job_id'])
                 if job['kind']!='lend' or job['status'] in TERMINAL:raise ValueError('no live lend %s (%s)'%(job['id'],job['status']))
-                self.heartbeats[job['id']]=time.time();return {'job_id':job['id'],'status':job['status']}
+                self.heartbeats[job['id']]=time.time();lend=self._granted(job)
+                # yield: a preemptible lend asked to stop its command (asked), or whose device serves calls (yielded)
+                return {'job_id':job['id'],'status':job['status'],'yield':lend.get('yield') if lend else None}
+            if action=='lend_yield':
+                # A preemptible lend's borrower: its command has stopped, as lend_heartbeat asked.
+                job=self._job(args['job_id']);lend=self._granted(job) if job['kind']=='lend' else None
+                if lend is None:raise ValueError('no granted lend %s (%s)'%(job['id'],job['status']))
+                if lend.get('yield')=='asked':lend['yield']='yielded';self.cv.notify_all()
+                return {'job_id':job['id'],'yield':lend.get('yield')}
             if action=='lend_return':
                 job=self._job(args['job_id'])
                 if job['kind']!='lend':raise ValueError('not a lend job')
@@ -379,7 +399,7 @@ class Service:
                 raise ValueError('%s is reserved for research by %s until %s; what needs it is refused until it is returned'
                                  %(lane,whose(lend),time.strftime('%Y-%m-%d %H:%M %Z',time.localtime(lend['deadline']))))
         ident=uid(self.PREFIXES.get(kind,'job'));now=time.time()
-        urgent=int(kind=='engine' and 'model' not in req)
+        urgent=int(kind=='engine' and 'model' not in req or kind=='lend' and req.get('urgent') is True)
         with self.db:self.db.execute('INSERT INTO jobs(id,project,shot,kind,status,request,result,error,created,updated,request_key,request_hash,lane,step,waiting,urgent)'
             ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)',(ident,project,shot,kind,'queued',packed(req),None,None,now,now,key,fingerprint,stages[0][1],stages[0][0],urgent))
         self.cv.notify_all();return self._job(ident)
@@ -407,6 +427,27 @@ class Service:
         if label is not None:
             if not isinstance(label,str) or not 1<=len(label.strip())<=100:raise ValueError('label must say what the device is borrowed for (1-100 characters)')
             req['label']=label.strip()
+        # urgent: waits in front of every job and lend of its device that is not urgent (never stops the running one)
+        urgent=args.get('urgent',False)
+        if not isinstance(urgent,bool):raise ValueError('urgent must be true or false')
+        if urgent:req['urgent']=True
+        preemptible=args.get('preemptible',False);min_run=args.get('min_run_s')
+        if not isinstance(preemptible,bool):raise ValueError('preemptible must be true or false')
+        if preemptible:
+            if mode!='queued':raise ValueError('only a queued lend can be preemptible: its borrower runs one command it can stop and start again')
+            if min_run is None:min_run=YIELD_MIN_RUN_S
+            if isinstance(min_run,bool) or not isinstance(min_run,(int,float)) or not 0<=min_run<=LEND_HOURS['queued'][1]*3600:
+                raise ValueError('min_run_s must be a number of seconds from 0 to %d'%(LEND_HOURS['queued'][1]*3600))
+            req['preemptible']={'min_run_s':min_run}
+        elif min_run is not None:raise ValueError('min_run_s is for preemptible lends')
+        tuning={key:args[key] for key in ('power_w',*CLOCK_KEYS) if args.get(key) is not None}
+        if tuning:
+            if mode=='shared':raise ValueError('a shared lend runs at the card\'s own settings; power_w and clocks are for queued and exclusive lends')
+            power=tuning.get('power_w')
+            if power is not None and (isinstance(power,bool) or not isinstance(power,(int,float)) or not 0<power<=2000):
+                raise ValueError('power_w must be a number of W above 0, at most 2000')
+            for key in CLOCK_KEYS:check_clock('lend',key,tuning.get(key))
+            req['tuning']=tuning
         job=self._enqueue('',None,'lend',req,args.get('request_key'))
         self.heartbeats.setdefault(job['id'],time.time())
         return job
@@ -459,15 +500,16 @@ class Service:
         return {'device':lane,'owner':'shared lends','mode':'shared','granted':time.time()}
 
     def _lend_view(self, lend, env=False):
-        view={k:lend[k] for k in ('job_id','device','owner','label','mode','granted','deadline','vram_gib') if k in lend}
+        view={k:lend[k] for k in ('job_id','device','owner','label','mode','granted','deadline','vram_gib','tuning','tuning_applied','preemptible','yield') if k in lend}
         if env:view['env']=lend['env']
         return view
 
     def _queue_view(self, where, params):
         """Who a queue holds, for resource_status: a job without its request body (an engine
-        call's can be 28 MB), plus who borrows (a lend) or which engine it calls."""
+        call's can be 28 MB), plus who borrows (a lend) or which engine it calls. `urgent` only where it
+        goes first; an ORDER BY urgent in `where` then sorts by that alias, in the same order (1, then NULL)."""
         rows=self.db.execute("SELECT id,kind,status,step,project,shot,created,json_extract(request,'$.owner') AS owner,json_extract(request,'$.label') AS label,"
-                             "json_extract(request,'$.mode') AS mode,json_extract(request,'$.engine') AS engine,json_extract(request,'$.model') AS model FROM jobs "+where,params)
+                             "json_extract(request,'$.mode') AS mode,NULLIF(urgent,0) AS urgent,json_extract(request,'$.engine') AS engine,json_extract(request,'$.model') AS model FROM jobs "+where,params)
         return [{k:v for k,v in dict(row).items() if v not in (None,'')} for row in rows]
 
     def _brief(self, job):
@@ -517,7 +559,7 @@ class Service:
     def _next(self, lane):
         """The next job on `lane`, by the device's `queue` mode.
 
-        priority (default): engine calls by tenant name first, then by creation time. Where several
+        priority (default): engine calls by tenant name and urgent lends first, then by creation time. Where several
         stages of one plugin's jobs wait (a part's fallback device), a job of the stage whose
         part is loaded goes first, unless the oldest has already been passed over BATCH_PASS_LIMIT
         times. Only such stages ahead of any other job are considered: a lend keeps its place by
@@ -641,31 +683,115 @@ class Service:
             now=time.time()
             record={'job_id':ident,'device':lane,'owner':req['owner'],'mode':req['mode'],'granted':now,'deadline':now+req['hours']*3600}
             if req.get('label'):record['label']=req['label']
+            if req.get('tuning'):record['tuning']=req['tuning']
+            if req.get('preemptible'):record['preemptible']=req['preemptible']
             env=self.runtime.lend(lane,record)
         with self.cv:
             if not restored:
                 with self.db:self.db.execute('UPDATE jobs SET lent=? WHERE id=?',(packed(record),ident))
                 self.lends[lane]=dict(record,env=env);self.heartbeats[ident]=time.time()
                 self._relane()
+            self.lends[lane]['run_since']=time.time()   # restored: the borrower's command may have been started again
             self.cv.notify_all()
-            reason=None
-            while reason is None:
-                now=time.time();lend=self.lends[lane]
-                if lend.get('returned'):reason='returned'
-                elif self._job(ident)['status']=='cancelling':reason='cancelled'
-                elif now>=lend['deadline']:reason='deadline passed'
-                elif lend['mode']=='queued' and now-self.heartbeats.get(ident,0)>LEND_HEARTBEAT_S:reason='borrower stopped answering'
-                elif self.closing:raise ServiceStopping()   # still lent: the next start restores it
-                else:
+        while True:
+            with self.cv:
+                reason=None
+                while reason is None:
+                    now=time.time();lend=self.lends[lane];reason=self._lend_end(lend,now)
+                    if reason:break
+                    if self.closing:raise ServiceStopping()   # still lent: the next start restores it
+                    if lend.get('yield')=='yielded':break
                     until=lend['deadline']
                     if lend['mode']=='queued':until=min(until,self.heartbeats.get(ident,0)+LEND_HEARTBEAT_S)
+                    ask=self._yield_at(lane,lend)
+                    if ask is not None and ask<=now:
+                        lend['yield']='asked';lend['asked']=now;self.cv.notify_all();continue
+                    if ask is not None:until=min(until,ask)
                     self.cv.wait(timeout=min(5,max(.05,until-now)))
-            # The end is recorded before the device is reclaimed, so a restart in between cannot restore it.
-            with self.db:self.db.execute('UPDATE jobs SET lent=NULL WHERE id=?',(ident,))
-            del self.lends[lane]
+                if reason:
+                    # The end is recorded before the device is reclaimed, so a restart in between cannot restore it.
+                    with self.db:self.db.execute('UPDATE jobs SET lent=NULL WHERE id=?',(ident,))
+                    record['deadline']=lend['deadline'];del self.lends[lane]
+                    break
+            self._serve_yielded(lane,lend)
         left=self.runtime.reclaim(lane)
         with self.cv:self.heartbeats.pop(ident,None)
         return {**record,'returned':time.time(),'reason':reason,'left_behind':left}
+
+    def _lend_end(self, lend, now):
+        """Why granted lend `lend` (queued or exclusive) ends now, or None. Its deadline does not pass
+        while it yields its device to calls: it is moved by that time once the borrower has it back."""
+        if lend.get('returned'):return 'returned'
+        if self._job(lend['job_id'])['status']=='cancelling':return 'cancelled'
+        if 'asked' not in lend and now>=lend['deadline']:return 'deadline passed'
+        if lend['mode']=='queued' and now-self.heartbeats.get(lend['job_id'],0)>LEND_HEARTBEAT_S:return 'borrower stopped answering'
+        return None
+
+    def _waiting_call(self, lane):
+        """The engine call to serve next on `lane`, or None (by the device's queue order)."""
+        return self.db.execute("SELECT id FROM jobs WHERE waiting=1 AND lane=? AND kind='engine' ORDER BY "+self._order(lane)+" LIMIT 1",(lane,)).fetchone()
+
+    def _yield_at(self, lane, lend):
+        """When preemptible lend `lend` is to be asked to yield its device: once an engine call waits
+        for it and the borrower's command has run its `min_run_s`; None if it is not to be asked."""
+        if not lend.get('preemptible') or lend.get('yield') or self._waiting_call(lane) is None:return None
+        return lend['run_since']+lend['preemptible']['min_run_s']
+
+    def _serve_yielded(self, lane, lend):
+        """A preemptible lend whose borrower stopped its command (lend_yield): `lane` is taken back and
+        serves the engine calls waiting there, and those that come while YIELD_HOLD_S has not passed
+        since the last; then it is emptied and lent again, the lend's deadline moved by the time since
+        the borrower was asked, and the borrower starts its command again (lend_heartbeat no longer
+        says `yield`). Processes of the borrower still on the card after YIELD_CLEAR_S block it as
+        any foreign ones do, and it is lent again without serving anything. A lend that ends meanwhile
+        ends in _lend as usual, with what of ours is on the device left there. Other jobs (a render, a
+        batch job, a lend) wait for the lend to end, as before."""
+        ident=lend['job_id']
+        left=self.runtime.reclaim(lane)
+        give_up=time.monotonic()+YIELD_CLEAR_S
+        while left and time.monotonic()<give_up and not self.closing:
+            time.sleep(BLOCKED_RECHECK_S);left=self.runtime.check_device(lane)
+        if left:print('%s: the borrower of %s said its command stopped, but %s still on the card after %d s; lent again without serving'
+                      %(lane,ident,', '.join(left),YIELD_CLEAR_S),file=sys.stderr,flush=True)
+        idle_until=time.monotonic()   # nothing waiting any more (the calls were cancelled): back at once
+        while not left:
+            with self.cv:
+                if self.closing or self._lend_end(lend,time.time()):return
+                row=self._waiting_call(lane)
+                if row is None:
+                    wait=idle_until-time.monotonic()
+                    if wait<=0:break
+                    self.cv.wait(timeout=min(5,wait));continue
+                job=self._job(row['id'])
+                self.running[lane]=job['id'];self.started[lane]=time.monotonic()
+                with self.db:self.db.execute("UPDATE jobs SET status='running',waiting=0,updated=? WHERE id=?",(time.time(),job['id']))
+                self._active();self.cv.notify_all()
+            self._call(lane,job)
+            with self.cv:self.running[lane]=ident;self._active()
+            idle_until=time.monotonic()+YIELD_HOLD_S
+        with self.cv:
+            if self.closing or self._lend_end(lend,time.time()):return
+            record={k:v for k,v in lend.items() if k not in ('env','yield','asked','run_since')}
+            record['deadline']+=time.time()-lend['asked']
+        self.runtime.lend(lane,record)
+        with self.cv:
+            with self.db:self.db.execute('UPDATE jobs SET lent=? WHERE id=?',(packed(record),ident))
+            lend['deadline']=record['deadline'];lend['run_since']=time.time()
+            lend.pop('yield',None);lend.pop('asked',None)
+            self.cv.notify_all()
+
+    def _call(self, lane, job):
+        """One engine call on `lane`, run as _work runs it (with the calls that join it when its tenant takes several)."""
+        if self._slots(job)>1:self._engine_session(lane,job);return
+        result=error=None
+        try:result=self.runtime.engine(job['request'],self.state/'jobs'/job['id'],lane)
+        except Exception as exc:error=str(exc);self._stop_lane(lane)
+        with self.cv:
+            cancelled=self._job(job['id'])['status']=='cancelling'
+            status='cancelled' if cancelled else ('failed' if error else 'completed')
+            with self.db:self.db.execute('UPDATE jobs SET status=?,result=?,error=?,waiting=0,updated=? WHERE id=?',(status,packed(result) if result else None,error,time.time(),job['id']))
+            if cancelled:self._stop_lane(lane)
+            self.cv.notify_all()
 
     def _lend_session(self, lane, first):
         """Shared lends on `lane`, side by side. The device is emptied once and handed to `first`, then

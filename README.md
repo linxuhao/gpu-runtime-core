@@ -91,7 +91,7 @@ python3 runtime/gpu_top.py -w
 | `vendor` | `nvidia` (addressed by `uuid`) or `amd` (addressed by `pci`) |
 | `name` | what it is called on screen |
 | `placement` | `exclusive` (default) or `lru` |
-| `queue` | `priority` (default: calls by tenant name first, then by age), `fifo`, or `affinity` (also prefers jobs whose tenant is loaded, each passed over a bounded number of times) |
+| `queue` | `priority` (default: calls by tenant name and urgent lends first, then by age), `fifo`, or `affinity` (also prefers jobs whose tenant is loaded, each passed over a bounded number of times) |
 | `vram_margin_gib` | kept free on an `lru` card beyond what the newcomer declares (default 0.5) |
 | `power_cap_w` | AMD: the card's hwmon power cap must be at or below this before anything starts |
 | `power_w` | NVIDIA: the card's power limit in W while no tenant using it declares one, and while it is lent (see [Power limits](#power-limits)) |
@@ -164,7 +164,7 @@ except from the addresses in `GPU_TRUSTED_CLIENTS` on `/engines` and `/v1`.
 
 RPC actions: `models`, `backend`, `engine_submit`, `batch_submit`, `job_get`, `jobs_get`, `job_wait`,
 `job_cancel`, `resource_status`, `resource_acquire`, `resource_release`, `lend_submit`, `lend_get`,
-`lend_heartbeat`, `lend_return`, `device_drain`. Every submission takes a `request_key`: the same key
+`lend_heartbeat`, `lend_yield`, `lend_return`, `device_drain`. Every submission takes a `request_key`: the same key
 with the same request returns the same job, with another request it is refused.
 
 ### Lending and draining
@@ -173,6 +173,8 @@ with the same request returns the same job, with another request it is refused.
 python3 runtime/gpu_borrow.py run --device gpu0 --hours 2 -- python train.py   # queued; only gpu0 visible
 python3 runtime/gpu_borrow.py run --device gpu0 --vram-gib 12 -- python eval.py   # shared with other shared lends
 python3 runtime/gpu_borrow.py reserve --device gpu0 --hours 72 --label "fine-tune"   # exclusive; prints the env
+python3 runtime/gpu_borrow.py run --device gpu0 --urgent -- python bench.py   # queued in front of what waits
+python3 runtime/gpu_borrow.py run --device gpu0 --preemptible --hours 12 -- python train.py --resume   # engine calls get through
 python3 runtime/gpu_borrow.py release LEND_ID
 python3 runtime/gpu_drain.py gpu1              # finish its queue, take nothing new, then empty it
 python3 runtime/gpu_drain.py --resume gpu1
@@ -180,6 +182,20 @@ python3 runtime/gpu_drain.py --resume gpu1
 
 `--owner` (default user@host) says who borrows, `--label` what for; gpu_top and `gpu_borrow.py status`
 show both beside the lend.
+`--urgent` (`lend_submit` with `urgent: true`) puts the lend in front of every job and lend waiting for
+the device that is not urgent, behind the urgent ones (engine calls by tenant name, other urgent lends)
+by age; what runs on the device is not stopped. A `fifo` queue ignores it.
+
+A queued lend may be preemptible (`--preemptible`, `lend_submit` with `preemptible: true` and optionally
+`min_run_s`, default 20 min), for a long command that resumes from its checkpoints. When an engine call
+waits for the card and the command has run `min_run_s` since it last started, `lend_heartbeat` answers
+`yield: "asked"`; `gpu_borrow.py` (beating every 2 s) stops the command (SIGTERM, SIGKILL a minute later)
+and says so with `lend_yield`. The runtime then takes the card back, its own settings included, serves the
+engine calls waiting for it, and those that come within 5 minutes of the last, then empties it, lends it
+again with the deadline moved by the time since it asked, and `gpu_borrow.py` starts the same command
+again. Renders, batch jobs and other lends still wait for the lend to end. Processes of the borrower
+still on the card 2 minutes after it said it stopped block the card as foreign ones do, and it is lent
+again without serving.
 
 A shared lend (`--vram-gib`, `lend_submit` with `mode: "shared"` and `vram_gib`) queues like a queued
 one. When it reaches the head the card is emptied once, and every shared lend that comes to the head

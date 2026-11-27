@@ -1,4 +1,4 @@
-"""Prefill and decode speeds of the text servers (llama-server, vLLM), for gpu-top.
+"""Prefill and decode speeds of the text servers (llama-server, vLLM, Strata), for gpu-top.
 
 The service reads every running one each SAMPLE_S seconds and keeps WINDOW_S seconds of readings;
 speeds are what happened in that window. Prefill counts only the prompt tokens computed, not those
@@ -11,6 +11,9 @@ served from the prefix cache.
 - vLLM: /metrics, the whole server. It has no per-request progress, so "per stream" is the mean
   over the requests of the window: decode from the inter-token latencies, prefill from the time to
   first token (which includes any wait in vLLM's own queue).
+- Strata (serve/server.py --engine strata): read like llama-server, from /metrics/prometheus (the
+  same llamacpp:* counters, its drafts as strata:*) and /slots, which gives each request's prompt
+  but not how far it has decoded.
 """
 from collections import deque
 import json
@@ -32,12 +35,14 @@ GAUGES=('running','waiting','kv')
 LLAMA={'prompt':'llamacpp:prompt_tokens_total','prompt_s':'llamacpp:prompt_seconds_total',
        'generated':'llamacpp:tokens_predicted_total','generated_s':'llamacpp:tokens_predicted_seconds_total',
        'drafts':'llamacpp:spec_decode_num_draft_tokens_total','accepted':'llamacpp:spec_decode_num_accepted_tokens_total'}
+STRATA={**LLAMA,'drafts':'strata:drafts_offered_total','accepted':'strata:drafts_accepted_total'}
 
 
 def kind_of(command):
-    """'llama.cpp', 'vllm' or None (not a text server) from a server's command line."""
+    """'llama.cpp', 'vllm', 'strata' or None (not a text server) from a server's command line."""
     words=[os.path.basename(str(word)) for word in command]
     if 'llama-server' in words:return 'llama.cpp'
+    if ['--engine','strata'] in [words[i:i+2] for i in range(len(words)-1)]:return 'strata'
     if any(word=='vllm' or word.startswith('vllm.') for word in words):return 'vllm'
     return None
 
@@ -51,6 +56,12 @@ def describe(command):
         server=next(word for word in words if os.path.basename(word)=='llama-server')
         build=os.path.basename(os.path.dirname(server)) or None
         weights=words[words.index('-m')+1] if '-m' in words[:-1] else None
+    elif kind=='strata':
+        # serve/server.py --config <json>: the engine binary and the model's name are in that file
+        try:settings=json.loads(Path(words[words.index('--config')+1]).read_text()) if '--config' in words[:-1] else {}
+        except (OSError,ValueError):settings={}
+        build=os.path.basename(os.path.dirname(settings['exe'])) if settings.get('exe') else None
+        weights=settings.get('model_name')
     else:
         # .../venv/bin/python -m vllm... serve <weights>: the version from the venv's installed package
         found=sorted(Path(words[0]).parent.parent.glob('lib/python*/site-packages/vllm-*.dist-info'))
@@ -60,7 +71,7 @@ def describe(command):
 
 
 def parse_metrics(text, table):
-    """The counters of `table` (VLLM or LLAMA) from a /metrics page, each summed over its label sets."""
+    """The counters of `table` (VLLM, LLAMA or STRATA) from a /metrics page, each summed over its label sets."""
     found={};names={v:k for k,v in table.items()}
     for line in text.splitlines():
         match=re.match(r'([a-zA-Z_:]+)(\{[^}]*\})?\s+(\S+)$',line)
@@ -73,7 +84,7 @@ def parse_vllm(text):return parse_metrics(text,VLLM)
 
 
 def parse_llama(slots):
-    """slot id -> its request, from /slots."""
+    """slot id -> its request, from /slots. Strata's gives only the prompt: cached and decoded are None."""
     found={}
     for slot in slots:
         token=slot.get('next_token') or {}
@@ -81,6 +92,8 @@ def parse_llama(slots):
         found[slot['id']]={'busy':bool(slot.get('is_processing')),'task':slot.get('id_task'),
                            'computed':slot.get('n_prompt_tokens_processed') or 0,'cached':slot.get('n_prompt_tokens_cache') or 0,
                            'decoded':token.get('n_decoded') or 0}
+        if 'n_prompt_tokens_processed' not in slot and 'n_prompt_tokens' in slot:
+            found[slot['id']].update(computed=slot['n_prompt_tokens'],cached=None,decoded=None)
     return found
 
 
@@ -88,8 +101,9 @@ def read(url, kind, timeout=2):
     if kind=='vllm':
         with urllib.request.urlopen(url+'/metrics',timeout=timeout) as response:return parse_vllm(response.read().decode())
     with urllib.request.urlopen(url+'/slots',timeout=timeout) as response:slots=parse_llama(json.loads(response.read()))
+    page,table=('/metrics/prometheus',STRATA) if kind=='strata' else ('/metrics',LLAMA)
     try:
-        with urllib.request.urlopen(url+'/metrics',timeout=timeout) as response:metrics=parse_metrics(response.read().decode(),LLAMA)
+        with urllib.request.urlopen(url+page,timeout=timeout) as response:metrics=parse_metrics(response.read().decode(),table)
     except urllib.error.HTTPError:metrics=None   # started without --metrics
     return {'slots':slots,'metrics':metrics}
 
@@ -111,7 +125,7 @@ class TextRates:
             if before is not None and kind!='vllm':before=before['metrics']
             if counters and before and counters.get('generated',0)<before.get('generated',0):
                 readings.clear();entry['last'].clear();before=None   # a new server: its counters started over
-            if kind=='llama.cpp' and counters and before:
+            if kind!='vllm' and counters and before:
                 # what finished between the two readings: kept for a window in which nothing does
                 for phase,tokens,seconds in (('prefill','prompt','prompt_s'),('decode','generated','generated_s')):
                     took=counters.get(seconds,0)-before.get(seconds,0)
@@ -148,10 +162,10 @@ class TextRates:
                                'first_token_s':round(delta['ttft_s']/delta['ttft_n'],2) if delta['ttft_n'] else None},
                        accept=round(delta['accepted']/delta['drafts'],2) if delta['drafts'] else None)
             return out
-        # llama-server: each slot's request as it stands, and the engine's timings over the window.
+        # llama-server and Strata: each slot's request as it stands, and the engine's timings over the window.
         slots=final['slots'];was=first['slots']
         out.update(running=sum(s['busy'] for s in slots.values()),slots=len(slots),
-                   streams=[{'slot':slot,'busy':now['busy'],'prompt':now['computed']+now['cached'],'cached':now['cached'],'decoded':now['decoded']}
+                   streams=[{'slot':slot,'busy':now['busy'],'prompt':now['computed']+(now['cached'] or 0),'cached':now['cached'],'decoded':now['decoded']}
                             for slot,now in sorted(slots.items()) if now['busy'] or now!=was.get(slot)])
         if final['metrics'] is None or first['metrics'] is None:
             out['metrics']=False;return out

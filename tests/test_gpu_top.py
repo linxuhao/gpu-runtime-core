@@ -53,7 +53,9 @@ class RenderTests(unittest.TestCase):
             {'tenant':'qwen3-q4','kind':'llama.cpp','window_s':30,'running':1,'slots':1,'metrics':True,'prefill_tps':552.2,
              'decode_tps':56.6,'decode_age_s':12,'accept':0.93,'streams':[{'slot':0,'busy':True,'prompt':41126,'cached':41101,'decoded':9997}]},
             {'tenant':'asr-text','kind':'llama.cpp','window_s':30,'running':0,'slots':1,'metrics':False,'streams':[]},
-            {'tenant':'translator','kind':'llama.cpp','window_s':0}]}
+            {'tenant':'translator','kind':'llama.cpp','window_s':0},
+            {'tenant':'flash','kind':'strata','window_s':30,'running':1,'slots':1,'metrics':True,'prefill_tps':4366.1,
+             'decode_tps':126.0,'accept':0.88,'streams':[{'slot':0,'busy':True,'prompt':694,'cached':None,'decoded':None}]}]}
         text=self.draw({**STATE,'lanes':{'gpu0':lane}});lines=text.splitlines()
         everything=next(l for l in lines if 'qwen3-fp8' in l and 'all' in l)
         for part in ('prefill  1010 tok/s','decode   276 tok/s','16 running','cache hits 61%','KV 64%','MTP accepted 84%','last 30s'):self.assertIn(part,everything)
@@ -64,6 +66,9 @@ class RenderTests(unittest.TestCase):
             self.assertIn(part,engine)
         slot=next(l for l in lines if 'slot 0' in l)
         self.assertIn('prompt 41126 (41101 cached), 9997 decoded',slot);self.assertNotIn('tok/s',slot)
+        strata=next(l for l in lines if 'flash' in l)
+        for part in ('strata','prefill  4366 tok/s','decode   126 tok/s','MTP accepted 88%','1/1 slots busy'):self.assertIn(part,strata)
+        self.assertTrue(lines[lines.index(strata)+1].rstrip().endswith('slot 0  prompt 694'),'Strata tells the prompt only')
         self.assertIn('speeds need llama-server --metrics',next(l for l in lines if 'asr-text' in l));self.assertIn('measuring...',next(l for l in lines if 'translator' in l and 'text' in l))
 
     def test_the_runtimes_warnings_come_first(self):

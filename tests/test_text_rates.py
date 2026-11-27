@@ -43,6 +43,21 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 99
 llamacpp:requests_processing 1
 '''
 
+STRATA_METRICS='''# HELP llamacpp:prompt_tokens_total Prompt tokens read
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total %(prompt)s
+llamacpp:prompt_tokens_cached_total 0
+llamacpp:prompt_seconds_total %(prompt_s)s
+llamacpp:tokens_predicted_total %(generated)s
+llamacpp:tokens_predicted_seconds_total %(generated_s)s
+llamacpp:prompt_tokens_seconds 3414.4
+llamacpp:requests_processing 1
+strata:requests_total 7664
+strata:drafts_offered_total %(drafts)s
+strata:drafts_accepted_total %(accepted)s
+strata:model_loaded 1
+'''
+
 
 def llama(slots, **counters):
     """A llama-server reading: its slots, and its /metrics page (None: started without --metrics)."""
@@ -62,6 +77,7 @@ class TextRatesTests(unittest.TestCase):
         self.assertEqual(text_rates.kind_of(['/x/.venv-vllm/bin/python','-m','vllm.entrypoints.cli.main','serve','/m']),'vllm')
         self.assertEqual(text_rates.kind_of(['vllm','serve','/m']),'vllm')
         self.assertIsNone(text_rates.kind_of(['/x/audiocpp_server','--port','19020']))
+        self.assertEqual(text_rates.kind_of(['/x/.venv/bin/python','/x/serve/server.py','--engine','strata','--config','c.json']),'strata')
 
     def test_what_a_text_server_runs_is_told_from_its_command(self):
         llama=['/x/lcpp_bare/llama-b10679-cuda/llama-server','-m','/hub/snap/Qwen3.8-27B-UD-Q4_K_M.gguf','-c','131072']
@@ -71,6 +87,10 @@ class TextRatesTests(unittest.TestCase):
             vllm=[venv+'/bin/python','-m','vllm.entrypoints.cli.main','serve','/models/Qwen3.8-27B-FP8/','--port','18200']
             self.assertEqual(text_rates.describe(vllm),{'framework':'vllm','build':'vllm 0.31.0','weights':'Qwen3.8-27B-FP8'})
         self.assertEqual(text_rates.describe(['/x/audiocpp_server']),{})
+        with tempfile.TemporaryDirectory() as folder:
+            config=Path(folder)/'svc.json';config.write_text('{"exe": "/x/Strata/engine-sm80/strata", "model_name": "flash-iq3_s"}')
+            strata=['/x/.venv/bin/python','/x/serve/server.py','--engine','strata','--config',str(config),'--port','18400']
+            self.assertEqual(text_rates.describe(strata),{'framework':'strata','build':'engine-sm80','weights':'flash-iq3_s'})
 
     def test_vllm_in_all_and_per_request(self):
         rates=TextRates()
@@ -117,6 +137,20 @@ class TextRatesTests(unittest.TestCase):
         for second in (0,2):rates.record('translator','gpu1','llama.cpp',llama([slot(0,1,10,second)],off=True),second)
         [view]=rates.lane('gpu1')
         self.assertFalse(view['metrics']);self.assertNotIn('decode_tps',view);self.assertEqual(view['streams'][0]['decoded'],2)
+
+    def test_strata_reads_like_llama_server_from_its_prometheus_page(self):
+        def strata(prompt_tokens, busy=True, **counters):
+            base=dict(prompt=0,prompt_s=0,generated=0,generated_s=0,drafts=0,accepted=0);base.update(counters)
+            page=STRATA_METRICS%base
+            return {'slots':text_rates.parse_llama([{'id':0,'n_ctx':262144,'is_processing':busy,'n_prompt_tokens':prompt_tokens}]),
+                    'metrics':text_rates.parse_metrics(page,text_rates.STRATA)}
+        rates=TextRates()
+        rates.record('flash','gpu0','strata',strata(4000,prompt=10000,prompt_s=3,generated=100,generated_s=1,drafts=60,accepted=50),0)
+        rates.record('flash','gpu0','strata',strata(694,prompt=18000,prompt_s=5,generated=400,generated_s=3,drafts=300,accepted=250),4)
+        [view]=rates.lane('gpu0')
+        self.assertEqual((view['prefill_tps'],view['decode_tps'],view['accept'],view['metrics']),(4000.0,150.0,0.83,True))
+        self.assertEqual(view['streams'],[{'slot':0,'busy':True,'prompt':694,'cached':None,'decoded':None}],
+                         'Strata\'s /slots tells the prompt only')
 
     def test_a_restarted_llama_server_starts_its_window_over(self):
         rates=TextRates()

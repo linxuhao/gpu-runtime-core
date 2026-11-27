@@ -440,6 +440,20 @@ class LendTests(QueueHarness):
             finally:stop.set()
         self.wait(x)
 
+    def test_an_urgent_lend_waits_in_front_of_what_is_queued_but_does_not_stop_the_running_job(self):
+        held=self.rt.gate('sample:x');x=self.render('x');self.rt.wait_started('sample:x')
+        plain=self.lend('plain');first=self.lend('first',urgent=True)
+        self.assertEqual(self.call('lend_get',job_id=first['id'])['ahead'],1,'only the running render is ahead')
+        self.assertEqual(self.call('lend_get',job_id=plain['id'])['ahead'],2,'the urgent lend now waits in front of it')
+        waiting=self.call('resource_status')['lanes']['gpu0']['waiting']
+        self.assertEqual([(j['id'],j.get('urgent')) for j in waiting],[(first['id'],1),(plain['id'],None)])
+        self.assertIsNone(self.granted(first),'the running render keeps the device')
+        held.set();self.until(lambda:self.granted(first) is not None,what='urgent granted')
+        self.assertIsNone(self.granted(plain))
+        self.call('lend_return',job_id=first['id']);self.wait(first)
+        self.until(lambda:self.granted(plain) is not None,what='plain granted next')
+        self.call('lend_return',job_id=plain['id']);self.wait(plain);self.wait(x)
+
     def test_the_deadline_takes_the_device_back(self):
         short=self.lend('short',hours=.5/3600)
         done=self.wait(short);self.assertEqual((done['status'],done['result']['reason']),('completed','deadline passed'))
@@ -486,12 +500,21 @@ class LendTests(QueueHarness):
         for args,message in (({'device':'gpu9'},'unknown device'),({'mode':'forever'},'mode must be'),
                              ({'hours':0},'hours must be'),({'hours':13},'at most 12 in queued'),
                              ({'mode':'exclusive','hours':24*15},'at most 336'),({'owner':' '},'owner'),
-                             ({'label':' '},'label'),({'label':'x'*101},'label'),({'label':7},'label'),
+                             ({'label':' '},'label'),({'label':'x'*101},'label'),({'label':7},'label'),({'urgent':'yes'},'urgent must be'),
                              ({'mode':'shared'},'declares the VRAM'),({'mode':'shared','vram_gib':0},'vram_gib above 0'),
-                             ({'mode':'shared','vram_gib':True},'vram_gib'),({'vram_gib':8},'for shared lends')):
+                             ({'mode':'shared','vram_gib':True},'vram_gib'),({'vram_gib':8},'for shared lends'),
+                             ({'power_w':0},'power_w must be'),({'power_w':'200'},'power_w must be'),({'clock_max_mhz':1650.5},'whole number'),
+                             ({'vf_offset_mhz':5000},'from -1000 to 1000'),({'mode':'shared','vram_gib':8,'vf_offset_mhz':0},'shared lend runs')):
             with self.subTest(args=args),self.assertRaisesRegex(ValueError,message):
                 self.call('lend_submit',**{'device':'gpu0','mode':'queued','hours':1,'owner':'lab','request_key':'bad',**args})
         self.assertEqual(self.lend('ok',mode='exclusive',hours=24*14)['kind'],'lend')
+
+    def test_card_settings_asked_for_go_with_the_lend(self):
+        borrow=self.lend('tuned',mode='exclusive',vf_offset_mhz=0,clock_max_mhz=1410)
+        self.until(lambda:self.granted(borrow) is not None,what='granted')
+        self.assertEqual(self.rt.lends[0][1]['tuning'],{'vf_offset_mhz':0,'clock_max_mhz':1410})
+        self.assertEqual(self.granted(borrow)['tuning'],{'vf_offset_mhz':0,'clock_max_mhz':1410})
+        self.call('lend_return',job_id=borrow['id']);self.wait(borrow)
 
 
 class SharedLendTests(QueueHarness):
@@ -712,6 +735,81 @@ class BatchingTests(unittest.TestCase):
         self.assertEqual([self.take(),self.take(),self.take(),self.take()],['s1','l','e1','e2'],'renders created after the lend wait behind it')
 
 
+class PreemptibleLendTests(QueueHarness):
+    """A preemptible queued lend lets the engine calls waiting for its device through: the borrower is
+    asked to stop its command once it has run min_run_s, the device serves the calls (and those that
+    follow within YIELD_HOLD_S), then it is lent again with the deadline moved. Engines run on gpu1."""
+    def setUp(self):
+        super().setUp()
+        p=patch.multiple(job_service,YIELD_HOLD_S=.5,YIELD_CLEAR_S=.5);p.start();self.patches.append(p)
+    def beat(self,j):return self.call('lend_heartbeat',job_id=j['id'])['yield']
+
+    def test_calls_wait_for_the_min_run_then_the_borrower_yields_and_gets_the_device_back(self):
+        borrow=self.lend('borrow',device='gpu1',preemptible=True,min_run_s=1)
+        self.until(lambda:self.granted(borrow) is not None,what='granted')
+        first=self.granted(borrow);self.assertEqual(first['preemptible'],{'min_run_s':1})
+        e=self.engine('e')
+        time.sleep(.3)
+        self.assertIsNone(self.beat(borrow),'not asked before its command ran min_run_s')
+        self.assertEqual(self.job(e)['status'],'queued')
+        self.until(lambda:self.beat(borrow)=='asked',what='asked to yield')
+        self.assertEqual(self.call('resource_status')['lanes']['gpu1']['lent']['yield'],'asked')
+        time.sleep(.2);self.assertEqual(self.job(e)['status'],'queued','nothing runs before the borrower says it stopped')
+        self.assertEqual(self.call('lend_yield',job_id=borrow['id'])['yield'],'yielded')
+        self.assertEqual(self.wait(e)['status'],'completed')
+        self.assertEqual(self.rt.reclaimed,['gpu1'])
+        e2=self.engine('e2',path='/v1/again')   # within the hold: served without asking again
+        self.assertEqual(self.wait(e2)['status'],'completed')
+        self.until(lambda:len(self.rt.lends)==2,what='lent again')
+        self.until(lambda:self.beat(borrow) is None,what='the borrower told to start again')
+        again=self.granted(borrow);self.assertGreater(again['deadline'],first['deadline'],'the time it served calls is added')
+        self.assertNotIn('yield',again)
+        self.assertEqual(self.rt.lends[1][1]['deadline'],again['deadline'])
+        self.assertEqual(self.job(borrow)['lent']['deadline'],again['deadline'],'recorded for a restart')
+        self.call('lend_return',job_id=borrow['id'])
+        done=self.wait(borrow);self.assertEqual((done['status'],done['result']['reason']),('completed','returned'))
+        self.assertEqual(done['result']['deadline'],again['deadline'])
+
+    def test_a_lend_that_is_not_preemptible_is_never_asked(self):
+        borrow=self.lend('borrow',device='gpu1')
+        self.until(lambda:self.granted(borrow) is not None,what='granted')
+        e=self.engine('e');time.sleep(.5)
+        self.assertIsNone(self.beat(borrow));self.assertEqual(self.job(e)['status'],'queued')
+        with self.assertRaisesRegex(ValueError,'no granted lend'):self.call('lend_yield',job_id=e['id'])
+        self.assertIsNone(self.call('lend_yield',job_id=borrow['id'])['yield'],'not asked: nothing changes')
+        self.call('lend_return',job_id=borrow['id']);self.wait(borrow)
+        self.assertEqual(self.wait(e)['status'],'completed')
+
+    def test_only_a_queued_lend_is_preemptible(self):
+        with self.assertRaisesRegex(ValueError,'only a queued lend'):self.lend('x',mode='exclusive',preemptible=True)
+        with self.assertRaisesRegex(ValueError,'only a queued lend'):self.share('y',12,preemptible=True)
+        with self.assertRaisesRegex(ValueError,'min_run_s is for preemptible'):self.lend('z',min_run_s=60)
+        with self.assertRaisesRegex(ValueError,'min_run_s must be'):self.lend('w',preemptible=True,min_run_s=-1)
+        self.assertEqual(self.lend('v',preemptible=True)['request']['preemptible'],{'min_run_s':job_service.YIELD_MIN_RUN_S})
+
+    def test_a_lend_returned_while_its_device_serves_calls_ends_there(self):
+        held=self.rt.gate('engine:/v1/audio/transcriptions')
+        borrow=self.lend('borrow',device='gpu1',preemptible=True,min_run_s=0)
+        self.until(lambda:self.granted(borrow) is not None,what='granted')
+        e=self.engine('e');self.until(lambda:self.beat(borrow)=='asked',what='asked')
+        self.call('lend_yield',job_id=borrow['id']);self.rt.wait_started('engine:/v1/audio/transcriptions')
+        self.call('lend_return',job_id=borrow['id']);held.set()
+        done=self.wait(borrow);self.assertEqual(done['result']['reason'],'returned')
+        self.assertEqual(self.wait(e)['status'],'completed');self.assertEqual(len(self.rt.lends),1,'not lent again')
+
+    def test_borrower_processes_left_on_the_card_block_it_and_it_is_lent_again_without_serving(self):
+        borrow=self.lend('borrow',device='gpu1',preemptible=True,min_run_s=0)
+        self.until(lambda:self.granted(borrow) is not None,what='granted')
+        e=self.engine('e');self.until(lambda:self.beat(borrow)=='asked',what='asked')
+        self.rt.foreign['gpu1']=['4242 python']
+        self.call('lend_yield',job_id=borrow['id'])
+        self.until(lambda:len(self.rt.lends)==2,what='lent again')
+        self.assertEqual(self.job(e)['status'],'queued');self.assertNotIn(('start','engine:/v1/audio/transcriptions'),self.rt.log)
+        self.rt.foreign={}
+        self.call('lend_return',job_id=borrow['id']);self.wait(borrow)
+        self.assertEqual(self.wait(e)['status'],'completed')
+
+
 class BorrowCliTests(unittest.TestCase):
     """runtime/gpu_borrow.py against a real service socket (fake runtime underneath)."""
     def setUp(self):
@@ -814,6 +912,27 @@ class BorrowCliTests(unittest.TestCase):
                 self.assertLess(time.monotonic(),deadline);time.sleep(.05)
             self.assertIn('shared 12.0 GiB with',self.borrow('status').stdout)
         finally:p.terminate();p.wait(10)
+        [row]=self.lends();self.assertEqual(self.s.call('job_wait',{'job_id':row['id'],'timeout':5})['status'],'completed')
+
+    def test_run_preemptible_stops_the_command_for_engine_calls_and_starts_it_again(self):
+        import subprocess
+        starts=self.state/'starts'
+        with patch.multiple(job_service,YIELD_HOLD_S=.3):
+            p=subprocess.Popen([sys.executable,str(ROOT/'runtime'/'gpu_borrow.py'),'--socket',self.sock,'run','--device','gpu1','--preemptible',
+                                '--min-run-min','0','--','sh','-c','echo $$ >> %s; exec sleep 60'%starts],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+            try:
+                deadline=time.monotonic()+15
+                while not starts.exists():
+                    self.assertLess(time.monotonic(),deadline);time.sleep(.05)
+                e=self.s.call('engine_submit',{'engine':'audio','path':'/v1/x','method':'POST','body':'','content_type':'audio/wav','request_key':'e'})
+                self.assertEqual(self.s.call('job_wait',{'job_id':e['id'],'timeout':20})['status'],'completed')
+                while len(starts.read_text().split())<2:   # started again once the device is lent again
+                    self.assertLess(time.monotonic(),deadline+20);time.sleep(.05)
+                first,second=map(int,starts.read_text().split())
+                self.assertNotEqual(first,second)
+                self.assertEqual(self.rt.log.count(('start','lend:gpu1')),2,'lent again')
+            finally:p.terminate();_,err=p.communicate(timeout=30)
+        self.assertIn('stopping the command until they are served',err);self.assertIn('starting the command again',err)
         [row]=self.lends();self.assertEqual(self.s.call('job_wait',{'job_id':row['id'],'timeout':5})['status'],'completed')
 
 if __name__=='__main__':unittest.main()
