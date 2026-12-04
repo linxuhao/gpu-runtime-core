@@ -9,6 +9,8 @@ import uuid
 
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+import web_search
+
 
 class TokenGate:
     def __init__(self, app):self.app=app
@@ -43,13 +45,26 @@ def register(mcp, call, state):
     def plain_error(message,status):return JSONResponse({'error':message},status_code=status)
     def openai_error(message,status):return JSONResponse({'error':{'message':message,'type':'gpu_runtime','code':status}},status_code=status)
 
+    def gpu_headers(headers):
+        # X-GPU-Device: the device that ran the call (its backend in /v1/models), to know which outputs compare.
+        # X-GPU-Backend: the very process that answered, as the runtime checked it (GET /v1/backends/<id>).
+        return {'x-gpu-'+key:headers[key] for key in ('device','backend') if headers.get(key)}
+
     async def proxy(request,body,error,**target):
         """Queue one engine call (`target`: engine or model, and path) and stream its response back
         as the engine writes it."""
+        started=await start(request,body,error,**target)
+        if isinstance(started,Response):return started
+        headers,content=started
+        return StreamingResponse(content,status_code=headers['status'],headers={'content-type':headers['content_type'],**gpu_headers(headers)})
+
+    async def start(request,body,error,request_key=None,**target):
+        """Queue one engine call; once the engine answers, its headers (status, content_type, device,
+        backend) and its body's chunks as it writes them; or a Response: refused, failed, or a job to poll."""
         try:
             job=await call('engine_submit',**target,method=request.method,body=base64.b64encode(body).decode(),
                 content_type=request.headers.get('content-type','application/json'),
-                request_key=request.headers.get('x-request-id') or 'http-'+uuid.uuid4().hex)
+                request_key=request_key or request.headers.get('x-request-id') or 'http-'+uuid.uuid4().hex)
         except ValueError as e:return error(str(e),400)
         poll=job.get('request',{}).get('poll')
         if poll:return JSONResponse({'id':job['id'],poll['field']:poll['prefix']+job['id']})   # see the GET in engine()
@@ -76,10 +91,7 @@ def register(mcp, call, state):
                         if chunk:yield chunk
                     break
                 await asyncio.sleep(.05)
-        # X-GPU-Device: the device that ran the call (its backend in /v1/models), to know which outputs compare.
-        # X-GPU-Backend: the very process that answered, as the runtime checked it (GET /v1/backends/<id>).
-        extra={'x-gpu-'+key:headers[key] for key in ('device','backend') if headers.get(key)}
-        return StreamingResponse(content(),status_code=headers['status'],headers={'content-type':headers['content_type'],**extra})
+        return headers,content()
 
     @mcp.custom_route('/engines/{engine}/{path:path}',methods=['GET','POST'])
     async def engine(request):
@@ -127,4 +139,13 @@ def register(mcp, call, state):
             # Ours, not the server's: the devices this call may run on (e.g. only gpu1, for output
             # identical to earlier calls); taken out of the body the server gets.
             target['devices']=parsed.pop('devices');body=json.dumps(parsed).encode()
+        if request.path_params['path']=='chat/completions' and 'web_search_options' in parsed:
+            # The model searches through the facade, round by round: see web_search.py.
+            try:reply=web_search.Reply(parsed,web_search.take_options(parsed))
+            except ValueError as e:return openai_error(str(e),400)
+            key=request.headers.get('x-request-id') or 'http-'+uuid.uuid4().hex
+            async def queue_round(body,number):
+                return await start(request,body,openai_error,request_key='%s-search-%d'%(key,number),
+                                   model=model,path='/v1/chat/completions',**target)
+            return await web_search.answer(reply,queue_round,openai_error,gpu_headers)
         return await proxy(request,body,openai_error,model=model,path='/v1/'+request.path_params['path'],**target)

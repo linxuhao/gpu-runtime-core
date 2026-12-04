@@ -162,6 +162,16 @@ except from the addresses in `GPU_TRUSTED_CLIENTS` on `/engines` and `/v1`.
 | `GET /files/jobs/…` | a job's output files |
 | `GET /health` | the runtime's status |
 
+`POST /v1/chat/completions` takes OpenAI's `web_search_options` (`{}`, or `search_context_size`
+low/medium/high for up to 1/3/6 searches; `user_location` is accepted and not used) for servers that cannot
+search, and the model searches as it sees fit, as with the providers' hosted search tools: the facade adds a
+`web_search` function tool and a note on citing, runs the searches the model calls for on SearXNG
+(`SEARXNG_URL`, 5 results each, numbered across the reply) and queues the next round with the results,
+until the model answers or calls the client's own tools. That message carries `annotations`, a
+`url_citation` (`url`, `title`, `start_index`, `end_index`) for each `[n]` it wrote. Streamed, content and
+reasoning flow as each round writes them, the search calls are left out, the annotations come on the delta
+of the chunk with `finish_reason`, and usage is the sum of the rounds. A failed search is told to the model.
+
 RPC actions: `models`, `backend`, `engine_submit`, `batch_submit`, `job_get`, `jobs_get`, `job_wait`,
 `job_cancel`, `resource_status`, `resource_acquire`, `resource_release`, `lend_submit`, `lend_get`,
 `lend_heartbeat`, `lend_yield`, `lend_return`, `device_drain`. Every submission takes a `request_key`: the same key
@@ -259,6 +269,7 @@ adding the actions that submit them (`tests/app_fixture.py`), and runs `job_serv
 | `GPU_RUNTIME_LOCK`, `GPU_PHASE_LOCK` | the runtime's lease and its host-wide phase lock (default: in the state directory) |
 | `HOST_DPKG_STATUS` | the host's dpkg status file, to compare its Mesa with the image's (default `/host/dpkg/status`) |
 | `GPU_STATE`, `GPU_TOKEN_FILE`, `GPU_TRUSTED_CLIENTS` | the facade's state directory, token file and trusted addresses |
+| `SEARXNG_URL` | the SearXNG `/search` endpoint the facade searches for `web_search_options` (unset: refused) |
 | `GPU_RUNTIME_SOCKET` | the socket the CLIs use (default `state/runtime.sock` beside the directory they run from) |
 | `GPU_POWER_SOCKET` | the power helper the runtime asks to set NVIDIA power limits (default `state/power.sock`) |
 
